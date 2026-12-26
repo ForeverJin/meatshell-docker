@@ -63,6 +63,7 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/http.json.example /etc/meatshell/http.json.example
 COPY docker/mint-token.py /etc/meatshell/mint-token.py
 COPY docs/REMOTE_MCP.md /usr/share/doc/meatshell/REMOTE_MCP.md
+COPY skills /usr/share/doc/meatshell/skills
 RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/meatshell
 
 ENV MEATSHELL_DATA_DIR=/data \

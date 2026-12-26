@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "agent_file.rs"]
+mod agent_file;
+
 use uuid::Uuid;
 
 use anyhow::{anyhow, Context, Result};
@@ -25,6 +28,7 @@ use russh::keys::key::PrivateKeyWithHashAlg;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use serde_json::json;
 use ssh_key::{HashAlg, PublicKey};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -1208,6 +1212,8 @@ async fn run_sftp(
 
             SftpCommand::Rename { from, to } => {
                 let refresh = parent_dir(&from);
+                let mut op_ok = true;
+                let mut op_error = String::new();
                 match sftp.rename(&from, &to).await {
                     Ok(_) => {
                         let _ = events.send(SessionEvent::SftpStatus(format!(
@@ -1229,12 +1235,20 @@ async fn run_sftp(
                         emit_tree(&tree_dirs, &tree_expanded, &events);
                     }
                     Err(e) => {
+                        op_ok = false;
+                        op_error = format!("{e}");
                         let _ = events.send(SessionEvent::SftpStatus(format!(
                             "{}: {e}",
                             t("重命名失败", "Rename failed")
                         )));
                     }
                 }
+                let _ = events.send(SessionEvent::SftpOpResult {
+                    op: "rename".into(),
+                    ok: op_ok,
+                    error: op_error,
+                    data: json!({ "from": from, "to": to }),
+                });
                 if let Ok(entries) = list_dir_impl(&sftp, &refresh).await {
                     publish_dir_entries(&handle, &owner_cache, &names_ready_rx, &events, refresh, entries).await;
                 }
@@ -1266,6 +1280,8 @@ async fn run_sftp(
 
             SftpCommand::MkDir(path) => {
                 let refresh = parent_dir(&path);
+                let mut op_ok = true;
+                let mut op_error = String::new();
                 match sftp.create_dir(&path).await {
                     Ok(_) => {
                         let _ = events.send(SessionEvent::SftpStatus(format!(
@@ -1278,12 +1294,20 @@ async fn run_sftp(
                         emit_tree(&tree_dirs, &tree_expanded, &events);
                     }
                     Err(e) => {
+                        op_ok = false;
+                        op_error = format!("{e}");
                         let _ = events.send(SessionEvent::SftpStatus(format!(
                             "{}: {e}",
                             t("新建文件夹失败", "Create folder failed")
                         )));
                     }
                 }
+                let _ = events.send(SessionEvent::SftpOpResult {
+                    op: "mkdir".into(),
+                    ok: op_ok,
+                    error: op_error,
+                    data: json!({ "path": path }),
+                });
                 if let Ok(entries) = list_dir_impl(&sftp, &refresh).await {
                     publish_dir_entries(&handle, &owner_cache, &names_ready_rx, &events, refresh, entries).await;
                 }
@@ -1430,6 +1454,81 @@ async fn run_sftp(
                         )));
                     }
                 }
+            }
+
+            // --- Automation-facing operations (MCP / CLI) -------------------
+            SftpCommand::Stat(path) => {
+                // A missing path is a normal answer for callers probing before
+                // a write; only other failures are reported as errors.
+                let (ok, error, data) = match sftp.metadata(&path).await {
+                    Ok(meta) => (true, String::new(), stat_json(&path, &meta)),
+                    Err(e) => {
+                        let text = format!("{e}");
+                        if is_missing_path_error(&text) {
+                            (true, String::new(), missing_stat_json(&path))
+                        } else {
+                            (false, text, missing_stat_json(&path))
+                        }
+                    }
+                };
+                let _ = events.send(SessionEvent::SftpOpResult {
+                    op: "stat".into(),
+                    ok,
+                    error,
+                    data,
+                });
+            }
+
+            SftpCommand::Remove { path, recursive } => {
+                let result = remove_impl(&sftp, &path, recursive).await;
+                let _ = events.send(SessionEvent::SftpOpResult {
+                    op: "delete".into(),
+                    ok: result.is_ok(),
+                    error: result.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default(),
+                    data: json!({ "path": path, "recursive": recursive }),
+                });
+            }
+
+            SftpCommand::AgentFile{op,args}=>{
+                let result=agent_file::run(&sftp,&op,&args).await;
+                let _=events.send(SessionEvent::SftpOpResult{op,ok:result.is_ok(),error:result.as_ref().err().map(|e|format!("{e:#}")).unwrap_or_default(),data:result.unwrap_or_default()});
+            }
+            SftpCommand::ReadTextSlice {
+                remote,
+                offset,
+                max_bytes,
+                tail_lines,
+            } => {
+                let result =
+                    read_text_slice_impl(&sftp, &remote, offset, max_bytes, tail_lines).await;
+                let (ok, error, data) = match result {
+                    Ok(data) => (true, String::new(), data),
+                    Err(e) => (false, format!("{e:#}"), json!({ "path": remote })),
+                };
+                let _ = events.send(SessionEvent::SftpOpResult {
+                    op: "read_text".into(),
+                    ok,
+                    error,
+                    data,
+                });
+            }
+
+            SftpCommand::WriteTextAtomic {
+                remote,
+                content,
+                backup,
+            } => {
+                let result = write_text_atomic_impl(&sftp, &remote, &content, backup).await;
+                let (ok, error, data) = match result {
+                    Ok(data) => (true, String::new(), data),
+                    Err(e) => (false, format!("{e:#}"), json!({ "path": remote })),
+                };
+                let _ = events.send(SessionEvent::SftpOpResult {
+                    op: "write".into(),
+                    ok,
+                    error,
+                    data,
+                });
             }
             // Drag-out to the OS file manager (#504). Both run on their own
             // task so the panel keeps listing while Explorer copies.
@@ -1848,6 +1947,231 @@ async fn write_text_file(sftp: &SftpSession, remote: &str, content: &str) -> Res
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Automation-facing file operations (MCP / CLI)
+// ---------------------------------------------------------------------------
+
+fn stat_json(path: &str, meta: &FileAttributes) -> serde_json::Value {
+    let mode = meta.permissions.unwrap_or(0);
+    let kind = mode & 0o170_000;
+    json!({
+        "path": path,
+        "exists": true,
+        "is_directory": kind == 0o040_000,
+        "is_file": kind == 0o100_000,
+        "is_symlink": kind == 0o120_000,
+        "size": meta.size.unwrap_or(0),
+        "mode": format!("{:04o}", mode & 0o7777),
+        "permissions": crate::ssh::format_permissions(mode),
+        "modified": meta.mtime,
+        "uid": meta.uid,
+        "gid": meta.gid,
+    })
+}
+
+fn missing_stat_json(path: &str) -> serde_json::Value {
+    json!({ "path": path, "exists": false })
+}
+
+/// SFTP v3 has no portable "not found" code path in this client, so classify
+/// the status text. Everything else stays an error rather than being reported
+/// as a missing file.
+fn is_missing_path_error(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("no such file")
+        || text.contains("not found")
+        || text.contains("does not exist")
+        || text.contains("nosuchfile")
+}
+
+/// Paths a delete may never target, regardless of the caller's flags. Removing
+/// `/` or `.` recursively would wipe the account's reachable tree.
+fn is_dangerous_delete_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.trim_end_matches('/').is_empty() {
+        return true;
+    }
+    matches!(trimmed.trim_end_matches('/'), "." | ".." | "~" | "~/." | "~/..")
+}
+
+async fn remove_impl(sftp: &SftpSession, path: &str, recursive: bool) -> Result<()> {
+    if is_dangerous_delete_path(path) {
+        return Err(anyhow!("refusing to delete {path:?}: path is too broad"));
+    }
+    let meta = sftp
+        .metadata(path)
+        .await
+        .with_context(|| format!("stat remote {path} before delete"))?;
+    let mode = meta.permissions.unwrap_or(0);
+    let is_dir = (mode & 0o170_000) == 0o040_000;
+    if is_dir {
+        if !recursive {
+            return Err(anyhow!(
+                "{path} is a directory; pass recursive=true to remove it and its contents"
+            ));
+        }
+        remove_dir_recursive(sftp, path).await
+    } else {
+        sftp.remove_file(path)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow!("remove file {path}: {e}"))
+    }
+}
+
+async fn read_text_slice_impl(
+    sftp: &SftpSession,
+    remote: &str,
+    offset: u64,
+    max_bytes: usize,
+    tail_lines: Option<u32>,
+) -> Result<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let total = sftp
+        .metadata(remote)
+        .await
+        .ok()
+        .and_then(|meta| meta.size);
+    let max_bytes = max_bytes.clamp(1, 4 * 1024 * 1024) as u64;
+    let (start, take) = match tail_lines {
+        // Read the trailing window that can hold the requested lines, then cut
+        // it down client-side; the bound keeps a huge log from being pulled.
+        // Servers that omit the size fall back to the leading window.
+        Some(_) => match total {
+            Some(total) => {
+                let window = max_bytes.min(total);
+                (total.saturating_sub(window), window)
+            }
+            None => (0, max_bytes),
+        },
+        None => {
+            let start = match total {
+                Some(total) => offset.min(total),
+                None => offset,
+            };
+            let take = match total {
+                Some(total) => max_bytes.min(total.saturating_sub(start)),
+                None => max_bytes,
+            };
+            (start, take)
+        }
+    };
+
+    let mut file = sftp
+        .open(remote)
+        .await
+        .with_context(|| format!("open remote {remote}"))?;
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .with_context(|| format!("seek remote {remote} to {start}"))?;
+    }
+    let mut bytes = Vec::with_capacity(take.min(1024 * 1024) as usize);
+    // One byte past the requested window tells us whether more data remains.
+    let mut reader = file.take(take + 1);
+    reader
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("read remote {remote}"))?;
+    let truncated = bytes.len() as u64 > take;
+    bytes.truncate(take as usize);
+
+    // A tail window may begin mid-codepoint; lossy conversion keeps the read
+    // useful instead of failing on an arbitrary byte boundary.
+    let mut text = crate::ssh::decode_command_output(&bytes, "UTF-8", truncated);
+    if let Some(lines) = tail_lines {
+        text = last_lines(&text, lines as usize);
+    }
+
+    Ok(json!({
+        "path": remote,
+        "content": text,
+        "offset": start,
+        "total_size": total,
+        "truncated": truncated,
+        "tail_lines": tail_lines,
+    }))
+}
+
+fn last_lines(text: &str, lines: usize) -> String {
+    if lines == 0 {
+        return String::new();
+    }
+    // A trailing newline terminates the last line; it is not an extra line.
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let breaks: Vec<usize> = trimmed.match_indices('\n').map(|(index, _)| index).collect();
+    if breaks.len() < lines {
+        return text.to_string();
+    }
+    let start = breaks[breaks.len() - lines] + 1;
+    text[start..].to_string()
+}
+
+async fn write_text_atomic_impl(
+    sftp: &SftpSession,
+    remote: &str,
+    content: &str,
+    backup: bool,
+) -> Result<serde_json::Value> {
+    if remote.trim().is_empty() || remote.ends_with('/') {
+        return Err(anyhow!("remote path must name a file: {remote:?}"));
+    }
+    let meta = sftp.metadata(remote).await.ok();
+    if let Some(meta) = &meta {
+        let mode = meta.permissions.unwrap_or(0);
+        if (mode & 0o170_000) == 0o040_000 {
+            return Err(anyhow!("{remote} is a directory; refusing to overwrite it"));
+        }
+    }
+    let created = meta.is_none();
+    let mode = meta.as_ref().and_then(|meta| meta.permissions);
+
+    let temp = format!(
+        "{}.ms-tmp-{}",
+        remote.trim_end_matches('/'),
+        Uuid::new_v4().simple()
+    );
+    // Write the temp file first so a failed transfer never truncates the
+    // original.
+    write_text_file(sftp, &temp, content).await?;
+
+    if backup && !created {
+        let backup_path = format!("{remote}.bak");
+        // A stale .bak must not block the rename; losing the previous backup is
+        // the documented cost of asking for one fixed backup slot.
+        let _ = sftp.remove_file(&backup_path).await;
+        if let Err(error) = sftp.rename(remote, &backup_path).await {
+            let _ = sftp.remove_file(&temp).await;
+            return Err(anyhow!(
+                "move {remote} to {backup_path} failed: {error}; original left in place"
+            ));
+        }
+    }
+
+    // Some servers refuse to rename onto an existing path, hence the
+    // remove-and-retry fallback.
+    if let Err(first) = sftp.rename(&temp, remote).await {
+        let _ = sftp.remove_file(remote).await;
+        if let Err(second) = sftp.rename(&temp, remote).await {
+            let _ = sftp.remove_file(&temp).await;
+            return Err(anyhow!(
+                "replace {remote} failed: {first}; retry after remove failed: {second}"
+            ));
+        }
+    }
+    if let Some(mode) = mode {
+        let _ = sftp.set_metadata(remote, chmod_attributes(mode)).await;
+    }
+
+    Ok(json!({
+        "path": remote,
+        "bytes": content.len(),
+        "created": created,
+        "backup": if backup && !created { Some(format!("{remote}.bak")) } else { None },
+    }))
+}
+
 /// File name component of a path.  Handles both remote (`/`) and local Windows
 /// (`\`) separators, so uploading `C:\…\frp.tar.gz` yields `frp.tar.gz` rather
 /// than the whole path (which previously became the remote file name).
@@ -1875,7 +2199,7 @@ fn sh_quote(s: &str) -> String {
 }
 
 async fn exec_remote_output(
-    handle: &client::Handle<SftpClientHandler>,
+    handle: &client::Handle<impl Handler>,
     cmd: &str,
 ) -> Result<(u32, String)> {
     let mut ch = handle
@@ -2343,7 +2667,7 @@ fn parse_owner_lookup_output(output: &str) -> (HashMap<u32, String>, HashMap<u32
 /// IDs this connection has never seen. Returns the entries and whether the
 /// remote lookup produced any new names (i.e. the caller should repaint).
 async fn enrich_entries_with_owners(
-    handle: &client::Handle<SftpClientHandler>,
+    handle: &client::Handle<impl Handler>,
     cache: &SharedOwnerCache,
     mut entries: Vec<RemoteEntry>,
 ) -> (Vec<RemoteEntry>, bool) {
@@ -2447,7 +2771,7 @@ enum OwnerLookup {
 }
 
 async fn resolve_owner_names(
-    handle: &client::Handle<SftpClientHandler>,
+    handle: &client::Handle<impl Handler>,
     uids: &[u32],
     gids: &[u32],
 ) -> OwnerLookup {
@@ -3399,4 +3723,85 @@ also-bad
         assert!(need.is_complete());
         assert!(second.iter().all(|e| e.owner.as_deref() == Some("alice")));
     }
+}
+
+#[cfg(test)]
+mod automation_op_tests {
+    use super::{is_dangerous_delete_path, is_missing_path_error, last_lines};
+
+    #[test]
+    fn delete_refuses_root_like_paths() {
+        for path in ["", " ", "/", "//", ".", "..", "~", "~/", "~/."] {
+            assert!(is_dangerous_delete_path(path), "{path:?}");
+        }
+        for path in ["/tmp/x", "x", "/var/log/app.log", "~/work/file", "/~"] {
+            assert!(!is_dangerous_delete_path(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn missing_path_classification_is_narrow() {
+        assert!(is_missing_path_error("No such file"));
+        assert!(is_missing_path_error("Status(NoSuchFile)"));
+        assert!(!is_missing_path_error("Permission denied"));
+    }
+
+    #[test]
+    fn last_lines_cuts_from_the_end() {
+        assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc\n");
+        assert_eq!(last_lines("a\nb\nc", 2), "b\nc");
+        assert_eq!(last_lines("a\nb\n", 10), "a\nb\n");
+        assert_eq!(last_lines("a\nb\n", 0), "");
+        assert_eq!(last_lines("", 3), "");
+    }
+}
+
+/// Headless file operations need no GUI worker. Keep SSH authentication but
+/// open a fresh subsystem for every call, including elevated configurations.
+pub(crate) async fn pooled_operation(session:&Session,jump:&[Session],command:SftpCommand)->Result<serde_json::Value>{
+    let lease=crate::ssh::pool::Lease::acquire(session,jump).await?;
+    let elevation=Elevation::resolve(&lease.handle,session,session.password.as_str()).await?;
+    let sftp=SftpSession::new(elevation.open_stream(&lease.handle).await?).await?;
+    let value=match command{
+        SftpCommand::ListDir(path)=>{
+            let entries=list_dir_impl(&sftp,&path).await?;
+            let cache=Arc::new(Mutex::new(OwnerNameCache::default()));
+            let (entries,_)=enrich_entries_with_owners(&lease.handle,&cache,entries).await;
+            let entries = entries
+                        .into_iter()
+                        .map(|entry| {
+                            json!({
+                                "name": entry.name,
+                                "path": entry.full_path,
+                                "is_directory": entry.is_dir,
+                                "size": entry.size,
+                                "modified": entry.modified,
+                                "mode": format!("{:04o}", entry.mode),
+                                "permissions": crate::ssh::format_permissions(entry.permissions_mode),
+                                "uid": entry.uid,
+                                "gid": entry.gid,
+                                "owner": entry.owner,
+                                "group": entry.group,
+                                "file_type": entry.file_type,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+
+            json!({"path":path,"entries":entries})
+        }
+        SftpCommand::AgentFile{op,args}=>agent_file::run(&sftp,&op,&args).await?,
+        SftpCommand::ReadTextSlice{remote,offset,max_bytes,tail_lines}=>read_text_slice_impl(&sftp,&remote,offset,max_bytes,tail_lines).await?,
+        SftpCommand::WriteTextAtomic{remote,content,backup}=>write_text_atomic_impl(&sftp,&remote,&content,backup).await?,
+        SftpCommand::Stat(path)=>match sftp.metadata(&path).await{
+            Ok(meta)=>stat_json(&path,&meta),
+            Err(e) if is_missing_path_error(&e.to_string())=>missing_stat_json(&path),
+            Err(e)=>return Err(e.into()),
+        },
+        SftpCommand::MkDir(path)=>{sftp.create_dir(&path).await?;json!({"path":path})}
+        SftpCommand::Rename{from,to}=>{sftp.rename(&from,&to).await?;json!({"from":from,"to":to})}
+        SftpCommand::Remove{path,recursive}=>{remove_impl(&sftp,&path,recursive).await?;json!({"path":path,"recursive":recursive})}
+        _=>return Err(anyhow!("unsupported pooled SFTP command")),
+    };
+    if sftp.close().await.is_ok(){lease.recycle();}
+    Ok(value)
 }

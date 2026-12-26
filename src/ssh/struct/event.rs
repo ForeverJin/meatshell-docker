@@ -135,6 +135,19 @@ pub enum SessionEvent {
     /// A double-clicked file could not be opened as text (#493): download it
     /// the usual way instead (download folder, conflict prompt and all).
     SftpDownloadInstead { path: String },
+    /// Structured result for automation-facing SFTP operations (MCP/CLI). The
+    /// desktop UI ignores this event; headless callers match on `op` and read
+    /// the operation-specific `data` object.
+    SftpOpResult {
+        /// Operation name: `stat`, `mkdir`, `rename`, `delete`, `write`, or
+        /// `read_text`.
+        op: String,
+        ok: bool,
+        /// Empty when `ok` is true. For `stat`, a missing path is reported as
+        /// `ok: true` with `data.exists: false`.
+        error: String,
+        data: serde_json::Value,
+    },
 }
 
 /// Handle retained by the UI layer to talk to a running session.

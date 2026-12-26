@@ -81,14 +81,34 @@ MCP 客户端把同一个 token 放进 `Authorization: Bearer <token>`，地址�
 
 ## MCP
 
-远程模式（Streamable HTTP，OAuth 2.1 资源服务器）提供 8 个工具：
-`import_sessions`、`list_sessions`、`get_session`、`run_command`、
-`list_remote_files`、`read_remote_text_file`、`upload_file`、`download_file`。
+v0.9.0 的 HTTP 和 stdio 模式提供 24 个工具。Agent 配套指南见 [Skill 安装说明](skills/README.md)。
+
+- 会话与探测包括 `import_sessions`、`list_sessions`、`get_session`、`get_capabilities`、`test_connection`、`get_system_info`。
+- 命令执行包括 `run_command`、`run_commands` 和 `run_script`。
+- 后台任务包括 `start_job`、`list_jobs`、`poll_job`、`read_job_output` 和 `stop_job`。
+- 文件定位包括 `list_remote_files`、`search_remote_files`、`search_remote_content`、`read_remote_text_file`。
+- 编辑与传输包括 `write_remote_text_file`、`edit_remote_text_file`、`apply_remote_patch`、`remote_file_op`、`upload_file` 和 `download_file`。
 
 ```bash
 ./meatshell --data-dir /var/lib/meatshell mcp serve \
   --http-config /etc/meatshell/http.json
+
+# 可选启动开关（默认全部关闭）
+#   --allow-config-import  允许真正应用 import_sessions
+#   --allow-remote-delete  允许 remote_file_op 的 delete
 ```
+
+SSH 命令的标准输出和错误输出分别解码。默认优先使用 UTF-8，解码失败时尝试
+GBK，兼容简体中文 Windows 的代码页 936。如果两种编码都能解码同一段字节，
+可将会话的 `encoding` 设为 `GBK` 或 `GB2312` 来指定编码。
+
+`run_commands` 复用连接，每条命令有独立 Shell 和超时。需要共享变量或目录时用
+`run_script`，自动选择 sh 或 Windows PowerShell。后台任务的元数据保存在
+数据目录的 `jobs.json`，重启后可用 `list_jobs` 找回，通过 `poll_job` 刷新状态。
+远端日志仍在目标主机临时目录，Windows 后台任务需要本地 CIM 进程创建权限。
+
+用 `start_line` 和 `end_line` 指定从 1 开始的闭区间。精确替换或单文件补丁建议先
+`dry_run=true`，确认差异后传入 `expected_sha256`。默认备份为 `.bak`，已有备份时中止。
 
 服务只校验 token，不签发 token；`issuer` / `resource` / `jwks_file` /
 `allowed_subjects` 的完整要求见 [`docs/REMOTE_MCP.md`](docs/REMOTE_MCP.md)。

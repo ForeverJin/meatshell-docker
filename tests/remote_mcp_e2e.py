@@ -180,7 +180,8 @@ def main():
             assert request(listing, token(sub='mallory'), a)[0] == 403
             assert request(listing, token(exp=int(time.time())-1), a)[0] == 401
             status, _, listed = request(listing, alice, a)
-            assert status == 200 and len(listed['result']['tools']) == 8
+            assert status == 200 and len(listed['result']['tools']) == 29
+            assert all(t['outputSchema']['type'] == 'object' for t in listed['result']['tools'])
             assert all(t.get('securitySchemes') == t.get('_meta', {}).get('securitySchemes') and t['securitySchemes'][0]['type'] == 'oauth2' for t in listed['result']['tools'])
             assert request(method='GET', auth=alice, session=a)[0] == 405
             print('PASS: authenticated initialize/list, OAuth tool metadata and principal session isolation')
@@ -194,6 +195,15 @@ def main():
             assert 'synthetic-not-a-real-secret' not in text and 'Fixture' in text
             _, _, value = call('run_command', dict(session_id='fixture', command='whoami'))
             assert value['result']['isError'] and 'disabled' in json.dumps(value).lower()
+            assert value['result']['structuredContent']['error']['code'] == 'PERMISSION_DENIED'
+            _, _, value = call('get_capabilities', dict(saved_session_id='fixture'))
+            caps = value['result']['structuredContent']
+            assert caps['file_read'] and not caps['commands'] and not caps['file_write']
+            for name, params in [('run_script', dict(script='echo hi')), ('get_system_info', {}),
+                                 ('edit_remote_text_file', dict(path='x', old_text='a', new_text='b')),
+                                 ('apply_remote_patch', dict(path='x', patch='unused'))]:
+                _, _, value = call(name, dict(session_id='fixture', **params))
+                assert value['result']['structuredContent']['error']['code'] == 'PERMISSION_DENIED'
             _, _, value = call('upload_file', dict(session_id='fixture', local_path=str(jwks), remote_directory='/tmp'))
             assert value['result']['isError']
             export = root / 'export.json'
@@ -337,6 +347,35 @@ def main():
                         raise AssertionError('SFTP fixture did not drain after transport cancellation')
                     assert sum(writes) < upload.stat().st_size
                 print('PASS: cancellation during active upload aborts child transfer and SSH transport')
+                # Simulate framed POSIX output without evaluating any remote input.
+                import re
+                original_exec = ssh_fixture.Server.check_channel_exec_request
+                def shell_request(self, channel, command):
+                    def serve():
+                        try:
+                            for line in channel.makefile("rb"):
+                                key = re.search(rb"[a-f0-9]{32}",line).group()
+                                channel.sendall_stderr(key+b"#")
+                                channel.sendall(key+b":0:/tmp"+key+b"#")
+                        except (OSError, EOFError, paramiko.SSHException):
+                            pass
+                    ssh_fixture.background(serve)
+                    return True
+                ssh_fixture.Server.check_channel_exec_request = shell_request
+                try:
+                    _, _, opened = call("open_terminal",dict(session_id="fixture",shell="sh",timeout_seconds=4),81)
+                    tid = opened["result"]["structuredContent"]["terminal_id"]
+                    for tool in ["terminal_read","close_terminal"]:
+                        _, _, other = request(dict(jsonrpc="2.0",id=82,method="tools/call",
+                            params=dict(name=tool,arguments=dict(terminal_id=tid))),bob,b)
+                        assert other["result"]["structuredContent"]["error"]["code"] == "TERMINAL_DISCONNECTED"
+                    _, _, state = call("terminal_exec",dict(terminal_id=tid,command="echo ok",timeout_seconds=4),83)
+                    assert state["result"]["structuredContent"]["state"] == "ready"
+                    _, _, closed_term = call("close_terminal",dict(terminal_id=tid),84)
+                    assert closed_term["result"]["structuredContent"]["state"] == "closed"
+                    print("PASS: terminal is private to its OAuth subject")
+                finally:
+                    ssh_fixture.Server.check_channel_exec_request = original_exec
             finally:
                 node.close()
                 ssh_fixture.Files = original_files

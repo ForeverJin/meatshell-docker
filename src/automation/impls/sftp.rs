@@ -32,71 +32,7 @@ pub(super) async fn list(
     path: String,
     timeout: Duration,
 ) -> Result<Value> {
-    let (events, mut event_rx) = mpsc::unbounded_channel();
-    let handle = AutomationSftp(crate::sftp::spawn_sftp(&tokio::runtime::Handle::current(), session, jump, events));
-    handle
-        .commands
-        .send(SftpCommand::ListDir(path.clone()))
-        .map_err(|_| anyhow!("SFTP worker stopped before listing {path}"))?;
-
-    let result = tokio::time::timeout(timeout, async {
-        let mut last_status = String::new();
-        while let Some(event) = event_rx.recv().await {
-            match event {
-                SessionEvent::SftpEntries {
-                    path: event_path,
-                    entries,
-                } if event_path == path || path == "." => {
-                    let entries = entries
-                        .into_iter()
-                        .map(|entry| {
-                            json!({
-                                "name": entry.name,
-                                "path": entry.full_path,
-                                "is_directory": entry.is_dir,
-                                "size": entry.size,
-                                "modified": entry.modified,
-                                "mode": format!("{:04o}", entry.mode),
-                                "permissions": crate::ssh::format_permissions(entry.permissions_mode),
-                                "uid": entry.uid,
-                                "gid": entry.gid,
-                                "owner": entry.owner,
-                                "group": entry.group,
-                                "file_type": entry.file_type,
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    return Ok(json!({ "path": event_path, "entries": entries }));
-                }
-                SessionEvent::SftpError(error) => return Err(anyhow!(error)),
-                SessionEvent::SftpStatus(status) => last_status = status,
-                SessionEvent::HostKeyPrompt { responder, .. } => {
-                    responder.respond(false);
-                    return Err(anyhow!("remote host key is not trusted by MeatShell"));
-                }
-                SessionEvent::CredentialPrompt { responder, .. } => {
-                    responder.respond(None);
-                    return Err(anyhow!("saved session credentials are incomplete"));
-                }
-                SessionEvent::MfaPrompt { responder, .. } => {
-                    responder.respond(None);
-                    return Err(anyhow!(
-                        "interactive MFA is not supported by MCP file tools"
-                    ));
-                }
-                _ => {}
-            }
-        }
-        Err(anyhow!(if last_status.is_empty() {
-            "SFTP worker stopped before returning a directory listing".to_string()
-        } else {
-            last_status
-        }))
-    })
-    .await
-    .map_err(|_| anyhow!("SFTP list timed out"))?;
-    let _ = handle.commands.send(SftpCommand::Close);
-    result
+    operation(session,jump,SftpCommand::ListDir(path),"list",timeout).await
 }
 
 pub(super) async fn read_text(
@@ -231,4 +167,114 @@ pub(super) async fn transfer(
     .map_err(|_| anyhow!("SFTP transfer timed out"))?;
     let _ = handle.commands.send(SftpCommand::Close);
     result
+}
+
+/// The underlying lease is discarded on cancellation or timeout.
+pub(super) async fn operation(
+    session: Session,
+    jump: Vec<Session>,
+    command: SftpCommand,
+    op: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    tokio::time::timeout(timeout,crate::sftp::pooled_operation(&session,&jump,command))
+        .await.map_err(|_| anyhow!("SFTP {op} timed out"))?
+}
+
+pub(super) async fn write_text(
+    session: Session,
+    jump: Vec<Session>,
+    path: String,
+    content: String,
+    backup: bool,
+    timeout: Duration,
+) -> Result<Value> {
+    operation(
+        session,
+        jump,
+        SftpCommand::WriteTextAtomic {
+            remote: path,
+            content,
+            backup,
+        },
+        "write",
+        timeout,
+    )
+    .await
+}
+
+pub(super) async fn stat(
+    session: Session,
+    jump: Vec<Session>,
+    path: String,
+    timeout: Duration,
+) -> Result<Value> {
+    operation(session, jump, SftpCommand::Stat(path), "stat", timeout).await
+}
+
+pub(super) async fn mkdir(
+    session: Session,
+    jump: Vec<Session>,
+    path: String,
+    timeout: Duration,
+) -> Result<Value> {
+    operation(session, jump, SftpCommand::MkDir(path), "mkdir", timeout).await
+}
+
+pub(super) async fn rename(
+    session: Session,
+    jump: Vec<Session>,
+    from: String,
+    to: String,
+    timeout: Duration,
+) -> Result<Value> {
+    operation(
+        session,
+        jump,
+        SftpCommand::Rename { from, to },
+        "rename",
+        timeout,
+    )
+    .await
+}
+
+pub(super) async fn remove(
+    session: Session,
+    jump: Vec<Session>,
+    path: String,
+    recursive: bool,
+    timeout: Duration,
+) -> Result<Value> {
+    operation(
+        session,
+        jump,
+        SftpCommand::Remove { path, recursive },
+        "delete",
+        timeout,
+    )
+    .await
+}
+
+pub(super) async fn read_slice(
+    session: Session,
+    jump: Vec<Session>,
+    path: String,
+    offset: u64,
+    max_bytes: usize,
+    tail_lines: Option<u32>,
+    timeout: Duration,
+) -> Result<Value> {
+    operation(
+        session,
+        jump,
+        SftpCommand::ReadTextSlice {
+            remote: path,
+            offset,
+            max_bytes,
+            tail_lines,
+        },
+        "read_text",
+        timeout,
+    )
+    .await
 }

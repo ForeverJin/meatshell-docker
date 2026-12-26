@@ -88,7 +88,7 @@ fn main() -> anyhow::Result<()> {
         StartMode::Mcp => mcp::run(&args),
         StartMode::Cli => cli::run(&args),
         StartMode::Usage => anyhow::bail!(
-            "usage: meatshell cli <command> | meatshell mcp serve [--http-config <file>]\n\
+            "usage: meatshell cli <command> | meatshell mcp serve [--allow-config-import] [--allow-remote-delete] [--http-config <file>]\n\
              try `meatshell cli help`"
         ),
     }

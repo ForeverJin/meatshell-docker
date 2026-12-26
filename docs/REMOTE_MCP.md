@@ -35,6 +35,9 @@ Existing profile settings remain authoritative:
 - SFTP transfers/imports require `mcp_allow_file_transfers`
 - Applying configuration imports additionally requires startup flag
   `--allow-config-import` (before `--http-config`)
+- Deleting remote paths (`remote_file_op` with `op: "delete"`) requires startup
+  flag `--allow-remote-delete` (before `--http-config`); directories additionally
+  require `recursive: true`, and root-like paths are always refused
 - Unknown/changed SSH host keys fail closed. Seed verified host trust as described
   below before using SSH/SFTP through the headless service; never bypass this check
 
@@ -371,3 +374,37 @@ cargo check --all-targets
 Tests generate synthetic RSA signing keys in memory, write only their public
 JWKS, create disposable profiles and connect solely to loopback fixtures.
 The binary contains CLI/MCP functionality only; there is no GUI in this tree.
+
+## Agent workflows in 0.9.0
+
+Both transports expose 24 tools with output schemas. For client installation see
+[MeatShell Skill](../skills/README.md). Existing profile gates and per-session
+visibility apply to all tools. A session ID is the saved SSH target, distinct
+from the HTTP transport session. Use saved_session_id when a bridge consumes session_id.
+
+- get_capabilities reports configuration gates. test_connection authenticates
+  without running commands. get_system_info and script/job tools require command permission.
+- run_commands reuses the connection with separate exec channels. Each command
+  has its own timeout within the overall HTTP deadline. run_script shares state
+  inside one invocation. Wrapped Windows scripts have an 8100-character limit
+  after encoding, including wrapper overhead. Use a saved script for long inputs.
+- list_sessions and list_remote_files support query, offset and limit.
+  SFTP search limits include 10,000 visited entries and 256 candidate files for
+  content searches. Read line ranges are 1-based and inclusive. Whole-file reads
+  and patch inputs use source files up to 512 KiB. Byte windows can split characters.
+- Editing needs file-transfer permission. Preview with dry_run and use the original_sha256
+  as expected_sha256 on apply. Existing .bak files block new backups. Edits use two
+  renames with restoration on failure. This cannot guarantee compare-and-swap against
+  concurrent external writers or protect against disconnection between renames.
+- Jobs persist in jobs.json per profile and target. Agents with command permission
+  on the same target share job visibility. Use one server per profile. The registry
+  limits active jobs to 32 and normally retains 128 records. Poll completed jobs
+  to release slots. Windows requires local CIM process creation. Log and exit files
+  stay on the remote host under its temporary directory and may be cleaned by the OS.
+  Use offset=0 then next_offset to consume output. Job names should contain no secrets.
+- A tool error has structuredContent.error.code and message. Command nonzero exits
+  and timeouts are command results. Check exit_code, timed_out and truncated before
+  continuing. A client timeout alone cannot establish whether a mutation happened.
+
+Run the Linux loopback integration test with `python3 tests/agent_e2e.py`
+after a debug build. It needs OpenSSH server and an unprivileged local user.

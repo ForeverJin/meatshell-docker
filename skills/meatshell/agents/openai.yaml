@@ -1,0 +1,4 @@
+interface:
+  display_name: "MeatShell"
+  short_description: "通过 MeatShell MCP 管理授权的远程主机、文件和部署任务"
+  default_prompt: "使用 $meatshell 检查指定远程主机的运行环境和服务状态。"

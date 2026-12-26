@@ -17,6 +17,7 @@ pub(crate) fn run_stdio() -> Result<()> {
         .build()
         .context("create MCP runtime")?;
     let allow_config_import = std::env::args().any(|arg| arg == "--allow-config-import");
+    let allow_remote_delete = std::env::args().any(|arg| arg == "--allow-remote-delete");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -25,7 +26,7 @@ pub(crate) fn run_stdio() -> Result<()> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => runtime.block_on(handle(request, allow_config_import)),
+            Ok(request) => runtime.block_on(handle(request, allow_config_import, allow_remote_delete)),
             Err(error) => Some(error_response(Value::Null, -32700, &error.to_string())),
         };
         if let Some(response) = response {
@@ -37,7 +38,11 @@ pub(crate) fn run_stdio() -> Result<()> {
     Ok(())
 }
 
-async fn handle(request: Value, allow_config_import: bool) -> Option<Value> {
+async fn handle(
+    request: Value,
+    allow_config_import: bool,
+    allow_remote_delete: bool,
+) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str);
     if id.is_none() {
@@ -52,7 +57,9 @@ async fn handle(request: Value, allow_config_import: bool) -> Option<Value> {
             id,
             json!({ "tools": super::tools::definitions() }),
         )),
-        Some("tools/call") => Some(call_tool(id, &params, allow_config_import).await),
+        Some("tools/call") => Some(
+            call_tool(id, &params, allow_config_import, allow_remote_delete).await,
+        ),
         Some(_) => Some(error_response(id, -32601, "method not found")),
         None => Some(error_response(id, -32600, "invalid request")),
     }
@@ -75,18 +82,23 @@ fn initialize(params: &Value) -> Value {
             "title": "MeatShell MCP",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "Manage saved MeatShell sessions and run permitted SSH automation without exposing stored secrets."
+        "instructions": super::tools::INSTRUCTIONS
     })
 }
 
-async fn call_tool(id: Value, params: &Value, allow_config_import: bool) -> Value {
+async fn call_tool(
+    id: Value,
+    params: &Value,
+    allow_config_import: bool,
+    allow_remote_delete: bool,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(id, -32602, "missing tool name");
     };
     let Some(arguments) = tool_arguments(params.get("arguments")) else {
         return error_response(id, -32602, "tool arguments must be a JSON object");
     };
-    match super::tools::call_mcp(name, &arguments, allow_config_import).await {
+    match super::tools::call_mcp(name, &arguments, allow_config_import, allow_remote_delete).await {
         Ok(value) => success_response(
             id,
             json!({
@@ -99,6 +111,7 @@ async fn call_tool(id: Value, params: &Value, allow_config_import: bool) -> Valu
             id,
             json!({
                 "content": [{ "type": "text", "text": format!("{error:#}") }],
+                "structuredContent": super::tools::error(&error),
                 "isError": true
             }),
         ),
@@ -153,6 +166,7 @@ mod tests {
                 "params": { "protocolVersion": "2025-06-18" }
             }),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -167,6 +181,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized"
             }),
+            false,
             false
         )
         .await
@@ -204,6 +219,7 @@ mod tests {
                 }
             }),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -219,6 +235,7 @@ mod tests {
                 "method": "tools/call",
                 "params": { "name": "get_session", "arguments": arguments }
             }),
+            false,
             false,
         )
         .await
@@ -259,6 +276,7 @@ mod tests {
                 "params": { "name": "get_session", "arguments": [1] }
             }),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -274,9 +292,10 @@ mod tests {
                 "method": "tools/list"
             }),
             false,
+            false,
         )
         .await
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 29);
     }
 }

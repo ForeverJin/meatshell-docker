@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 /// Commands sent to the SFTP worker task from the UI thread.
 #[derive(Debug)]
 pub enum SftpCommand {
+    AgentFile {op:String,args:serde_json::Value},
     /// List the contents of a remote directory.
     ListDir(String),
     /// Fill owner/group names after the initial listing is already visible.
@@ -76,6 +77,30 @@ pub enum SftpCommand {
     OpenOrDownload { remote: String },
     /// Overwrite a remote file with text from the built-in editor (#70).
     WriteText { remote: String, content: String },
+    /// Stat one remote path. Replies with `SessionEvent::SftpOpResult`
+    /// (`op: "stat"`); a missing path is a successful reply with
+    /// `data.exists: false`.
+    Stat(String),
+    /// Remove one remote file, or a directory tree when `recursive` is set.
+    /// Replies with `SessionEvent::SftpOpResult` (`op: "delete"`).
+    Remove { path: String, recursive: bool },
+    /// Read a bounded slice of a remote text file. `tail_lines` reads the last
+    /// N lines of the trailing `max_bytes` window. Replies with
+    /// `SessionEvent::SftpOpResult` (`op: "read_text"`).
+    ReadTextSlice {
+        remote: String,
+        offset: u64,
+        max_bytes: usize,
+        tail_lines: Option<u32>,
+    },
+    /// Write text atomically (temp file + rename), optionally moving the
+    /// previous file to `<path>.bak` first. Replies with
+    /// `SessionEvent::SftpOpResult` (`op: "write"`).
+    WriteTextAtomic {
+        remote: String,
+        content: String,
+        backup: bool,
+    },
     /// Drag-out to the OS file manager (#504): stat `roots` and walk any
     /// folders, replying with every file/folder to create on the local side.
     WalkForExport {

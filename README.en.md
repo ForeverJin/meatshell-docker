@@ -88,14 +88,39 @@ password. The page sets CSP and `X-Frame-Options: DENY`; writes require the
 
 ## MCP
 
-The HTTP transport exposes eight tools: `import_sessions`, `list_sessions`,
-`get_session`, `run_command`, `list_remote_files`, `read_remote_text_file`,
-`upload_file`, `download_file`.
+Version 0.9.0 exposes 24 tools over HTTP and stdio. See the [client Skill](skills/README.md).
+
+- Environment and permissions include `get_capabilities`, `test_connection` and `get_system_info`.
+- Use `run_script` for shared shell state and `list_jobs` to recover job IDs.
+- Search with `search_remote_files` and `search_remote_content`. Preview and apply changes with `edit_remote_text_file` and `apply_remote_patch`.
+
+- Sessions: `import_sessions`, `list_sessions`, `get_session`
+- Commands: `run_command` (one stateless call), `run_commands` (one connection,
+  shared `cwd`/`env`), and `start_job` / `poll_job` / `read_job_output` /
+  `stop_job` for long-running work
+- Files: `list_remote_files`, `read_remote_text_file` (with
+  `offset`/`max_bytes`/`tail_lines`), `write_remote_text_file` (atomic write,
+  optional `.bak`), `remote_file_op` (`stat`/`mkdir`/`rename`/`delete`),
+  `upload_file`, `download_file`
 
 ```bash
 ./meatshell --data-dir /var/lib/meatshell mcp serve \
   --http-config /etc/meatshell/http.json
+
+# Optional startup switches (all off by default)
+#   --allow-config-import  apply import_sessions for real
+#   --allow-remote-delete  allow remote_file_op delete
 ```
+
+SSH commands decode stdout and stderr separately. Each stream defaults to UTF-8
+and falls back to GBK for Simplified Chinese Windows output (code page 936).
+If the same bytes are valid in both encodings, set the session's `encoding`
+to `GBK` or `GB2312` to force that interpretation.
+
+Each command in `run_commands` gets a fresh shell and its own timeout.
+Use `run_script` for shared state. The automatic script shell is sh or Windows PowerShell.
+The profile stores job metadata in `jobs.json`. Refresh cached states with `poll_job`.
+Remote logs stay in the target's temporary directory. Windows jobs require local CIM process creation.
 
 The service only verifies tokens; it never issues them. Issuer, resource, JWKS
 and subject requirements are in [`docs/REMOTE_MCP.md`](docs/REMOTE_MCP.md). There

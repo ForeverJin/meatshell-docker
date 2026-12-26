@@ -23,11 +23,12 @@ services:
         CARGO_REGISTRY_MIRROR: ${CARGO_REGISTRY_MIRROR:-}
         MEATSHELL_UID: ${MEATSHELL_UID:-1000}
         MEATSHELL_GID: ${MEATSHELL_GID:-1000}
-    image: meatshell-docker:${MEATSHELL_TAG:-0.8.0}
+    image: meatshell-docker:${MEATSHELL_TAG:-1.0.0}
     container_name: meatshell-mcp
     restart: unless-stopped
     user: "${MEATSHELL_UID:-1000}:${MEATSHELL_GID:-1000}"
     environment:
+      MEATSHELL_POOL_IDLE_SECONDS: "${MEATSHELL_POOL_IDLE_SECONDS:-300}"
       MEATSHELL_DATA_DIR: /data
       MEATSHELL_HTTP_CONFIG: /etc/meatshell/http.json
       TZ: ${TZ:-Asia/Shanghai}

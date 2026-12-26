@@ -3,8 +3,12 @@
 //! CLI and MCP are adapters over this module. Protocol framing, argument
 //! presentation, and human-readable output stay in their respective adapters.
 
+#[path = "impls/jobs.rs"]
+mod jobs;
 #[path = "impls/sftp.rs"]
 mod sftp;
+#[path = "impls/shell.rs"]
+mod shell;
 #[path = "struct/mod.rs"]
 mod structs;
 #[path = "impls/tools.rs"]

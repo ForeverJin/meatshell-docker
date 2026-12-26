@@ -23,7 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config cmake \
-            python3-cryptography python3-paramiko
+            python3-cryptography python3-paramiko openssh-server
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Unit tests
@@ -48,6 +48,7 @@ jobs:
           python3 tests/remote_mcp_e2e.py --exe target/release/meatshell
           python3 tests/remote_mcp_e2e.py --exe target/release/meatshell --caddy "$RUNNER_TEMP/meatshell-caddy/caddy"
           python3 tests/remote_mcp_e2e.py --exe target/release/meatshell --caddy "$RUNNER_TEMP/meatshell-caddy/caddy" --protocol-version 2025-11-25
+          MS_BIN=target/release/meatshell python3 tests/agent_e2e.py
           python3 tests/config_import_e2e.py --exe target/release/meatshell
           python3 tests/ssh_jump_chain_e2e.py --exe target/release/meatshell
           python3 tests/ssh_jump_chain_e2e.py --exe target/release/meatshell --stage-timeouts
@@ -61,6 +62,7 @@ jobs:
           cp target/release/meatshell "$STAGE/"
           cp README.md README.en.md THIRD_PARTY_NOTICES.md "$STAGE/"
           cp docs/REMOTE_MCP.md "$STAGE/docs/"
+          cp -R skills "$STAGE/"
           printf 'Headless CLI/MCP service; no desktop GUI.\nSource: %s\nVersion: %s\n' "$GITHUB_SHA" "$VERSION" > "$STAGE/BUILD_INFO.txt"
           tar -czf "$STAGE.tar.gz" "$STAGE"
           sha256sum "$STAGE.tar.gz" > "$STAGE.tar.gz.sha256"
@@ -70,3 +72,7 @@ jobs:
           path: |
             meatshell-v*-linux-x86_64-headless.tar.gz
             meatshell-v*-linux-x86_64-headless.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meatshell-skill
+          path: skills/meatshell/

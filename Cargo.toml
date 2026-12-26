@@ -1,6 +1,6 @@
 [package]
 name = "meatshell"
-version = "0.8.0"
+version = "1.0.0"
 edition = "2021"
 authors = ["meatshell contributors"]
 description = "Headless MeatShell: SSH/SFTP automation CLI and authenticated MCP server"

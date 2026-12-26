@@ -30,7 +30,7 @@ MCP 客户端 ──HTTPS──▶ Caddy（可选）──HTTP──▶ meatshel
 docker compose build
 # 等价于
 docker build --build-arg CARGO_REGISTRY_MIRROR=sparse+https://rsproxy.cn/index/ \
-             -t meatshell-docker:0.8.0 .
+             -t meatshell-docker:1.0.0 .
 
 # 只要二进制：
 docker build --target binary --output ./out .
@@ -84,6 +84,19 @@ docker compose logs -f meatshell
 
 容器特性：非 root、`read_only` 根文件系统、`cap_drop: ALL`、
 `no-new-privileges`，仅 `/data` 可写，`/tmp` 为 tmpfs，SIGTERM 优雅退出。
+
+可选启动开关默认关闭；容器里用 `command` 覆盖入口参数即可打开：
+
+```yaml
+services:
+  meatshell:
+    command: ["mcp", "serve", "--allow-remote-delete", "--http-config", "/etc/meatshell/http.json"]
+```
+
+- `--allow-config-import`：允许 `import_sessions` 真正写入 profile
+- `--allow-remote-delete`：允许 `remote_file_op` 的 `delete`（目录还需
+  `recursive: true`，root 级路径始终拒绝）
+
 
 ## 5. 验证
 

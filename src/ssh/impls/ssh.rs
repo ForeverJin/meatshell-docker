@@ -25,6 +25,9 @@ use super::connection::{
 };
 use super::structs::*;
 
+#[path="pool.rs"]
+pub(crate) mod pool;
+
 struct RuntimeTrigger {
     rule: SessionTrigger,
     buffer: String,
@@ -1466,6 +1469,8 @@ pub async fn test_session_auth(
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CommandExecution {
     pub stdout: String,
+    #[serde(skip)]
+    pub raw_stdout_bytes: usize,
     pub stderr: String,
     pub exit_code: Option<u32>,
     pub timed_out: bool,
@@ -1492,6 +1497,7 @@ pub async fn execute_command(
     )).await {
         Ok(result) => result,
         Err(_) => Ok(CommandExecution {
+            raw_stdout_bytes: 0,
             stdout: String::new(), stderr: String::new(), exit_code: None,
             timed_out: true, truncated: false,
         }),
@@ -1505,29 +1511,8 @@ async fn execute_command_inner(
     timeout: std::time::Duration,
     max_output_bytes: usize,
 ) -> Result<CommandExecution> {
-    let (events, event_rx) = mpsc::unbounded_channel();
-    drop(event_rx);
-    let config = ssh_client_config();
-    let (mut handle, mut jump_handle, mut remote_forwards) =
-        connect_ssh(&session, &jump, config.clone(), &events).await?;
-
-    match authenticate_session(
-        &mut handle,
-        &mut jump_handle,
-        &mut remote_forwards,
-        &session,
-        &jump,
-        config,
-        &events,
-    )
-    .await?
-    {
-        AuthResult::Success => {}
-        AuthResult::Cancelled => return Err(anyhow!("login cancelled")),
-        AuthResult::Failed => return Err(anyhow!("authentication failed")),
-    }
-
-    let mut channel = handle
+    let lease=pool::Lease::acquire(&session,&jump).await?;
+    let channel=lease.handle
         .channel_open_session()
         .await
         .context("open command channel")?;
@@ -1536,61 +1521,165 @@ async fn execute_command_inner(
         .await
         .context("execute remote command")?;
 
+    let result = collect_command(channel, timeout, max_output_bytes, &session.encoding).await;
+    if !result.timed_out {lease.recycle();}
+    Ok(result)
+}
+
+fn timed_out_execution() -> CommandExecution {
+    CommandExecution {
+        raw_stdout_bytes: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+        exit_code: None,
+        timed_out: true,
+        truncated: false,
+    }
+}
+
+/// One independent exec channel per command, sharing a transport.
+pub(crate) async fn isolated_exec(lease:&pool::Lease,command:&str,timeout:std::time::Duration,limit:usize,encoding:&str)->Result<CommandExecution>{
+    let run=async{
+        let channel=lease.handle.channel_open_session().await.context("open command channel")?;
+        channel.exec(true,command.as_bytes()).await.context("execute remote command")?;
+        Ok(collect_command(channel,timeout,limit,encoding).await)
+    };
+    tokio::time::timeout(timeout,run).await.unwrap_or_else(|_|Ok(timed_out_execution()))
+}
+
+async fn collect_command(
+    mut channel: Channel<Msg>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+    encoding: &str,
+) -> CommandExecution {
     let collect = async {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_code = None;
-        let mut truncated = false;
+        let mut stdout_truncated = false;
+        let mut stderr_truncated = false;
         while let Some(message) = channel.wait().await {
             match message {
                 ChannelMsg::Data { data } => {
-                    append_bounded(&mut stdout, &data, max_output_bytes, &mut truncated);
+                    stdout_truncated |= append_bounded(&mut stdout, &data, max_output_bytes);
                 }
                 ChannelMsg::ExtendedData { data, .. } => {
-                    append_bounded(&mut stderr, &data, max_output_bytes, &mut truncated);
+                    stderr_truncated |= append_bounded(&mut stderr, &data, max_output_bytes);
                 }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = Some(exit_status);
-                }
+                ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
                 ChannelMsg::Close => break,
                 _ => {}
             }
         }
         CommandExecution {
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            raw_stdout_bytes: complete_prefix(&stdout, encoding, stdout_truncated),
+            stdout: decode_command_output(&stdout, encoding, stdout_truncated),
+            stderr: decode_command_output(&stderr, encoding, stderr_truncated),
             exit_code,
             timed_out: false,
-            truncated,
+            truncated: stdout_truncated || stderr_truncated,
         }
     };
-
-    let result = match tokio::time::timeout(timeout, collect).await {
+    match tokio::time::timeout(timeout, collect).await {
         Ok(result) => result,
-        Err(_) => CommandExecution {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: None,
-            timed_out: true,
-            truncated: false,
-        },
-    };
-    let _ = handle
-        .disconnect(Disconnect::ByApplication, "command complete", "")
-        .await;
-    for jump_handle in jump_handle.into_iter().rev() {
-        let _ = jump_handle
-            .disconnect(Disconnect::ByApplication, "command complete", "")
-            .await;
+        Err(_) => timed_out_execution(),
     }
-    Ok(result)
 }
 
-fn append_bounded(target: &mut Vec<u8>, data: &[u8], limit: usize, truncated: &mut bool) {
+fn append_bounded(target: &mut Vec<u8>, data: &[u8], limit: usize) -> bool {
     let remaining = limit.saturating_sub(target.len());
     let take = remaining.min(data.len());
     target.extend_from_slice(&data[..take]);
-    *truncated |= take < data.len();
+    take < data.len()
+}
+
+// Log cursors count input bytes, excluding a character held back at the limit.
+fn complete_prefix(bytes: &[u8], label: &str, truncated: bool) -> usize {
+    use encoding_rs::{Encoding, UTF_8, GBK};
+    if !truncated {return bytes.len();}
+    let enc = Encoding::for_label(label.trim().as_bytes()).unwrap_or(UTF_8);
+    if enc==UTF_8 {
+        match std::str::from_utf8(bytes) {
+            Ok(_) => return bytes.len(),
+            Err(e) if e.error_len().is_none()=>return e.valid_up_to(),
+            Err(_)=>{}
+        }
+    } else if enc!=GBK {return bytes.len();}
+    let mut pos=0;
+    while pos<bytes.len() {
+        if (0x81..=0xfe).contains(&bytes[pos]) {
+            if pos+1==bytes.len(){return pos;}
+            if (0x40..=0xfe).contains(&bytes[pos+1]) && bytes[pos+1]!=0x7f {pos+=1;}
+        }
+        pos+=1;
+    }
+    pos
+}
+
+/// Decode each stream after reassembling SSH packets. Windows commands may
+/// emit CP936 (GBK) even when the session uses the default UTF-8 setting.
+pub(crate) fn decode_command_output(bytes: &[u8], label: &str, truncated: bool) -> String {
+    use encoding_rs::{Encoding, GBK, UTF_8};
+
+    let encoding = Encoding::for_label(label.trim().as_bytes()).unwrap_or(UTF_8);
+    if encoding != UTF_8 {
+        if truncated {
+            return crate::terminal::TerminalEncoding::new(label).decode(bytes);
+        }
+        return encoding.decode_without_bom_handling(bytes).0.into_owned();
+    }
+
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        // A partial UTF-8 character at the byte limit isn't evidence of GBK.
+        Err(err) if truncated && err.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned()
+        }
+        Err(_) if truncated => crate::terminal::TerminalEncoding::new("GBK").decode(bytes),
+        Err(_) => GBK
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes))
+            .into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod command_output_tests {
+    use super::{append_bounded, complete_prefix, decode_command_output};
+
+    #[test]
+    fn incremental_log_cursor_excludes_partial_characters() {
+        assert_eq!(complete_prefix(&"中文".as_bytes()[..5], "UTF-8", true),3);
+        assert_eq!(complete_prefix(b"\xd6\xd0\xce", "UTF-8", true),2);
+        assert_eq!(complete_prefix(b"\xd6\xd0\xce\xc4", "GBK", true),4);
+    }
+
+    #[test]
+    fn default_accepts_windows_cp936_and_preserves_utf8() {
+        let cp936 = b"\xbe\xdc\xbe\xf8\xb7\xc3\xce\xca\xa1\xa3\r\n";
+        let text = "拒绝访问。\r\n";
+        assert_eq!(decode_command_output(cp936, "UTF-8", false), text);
+        assert_eq!(decode_command_output(text.as_bytes(), "UTF-8", false), text);
+        assert_eq!(decode_command_output(b"bad\xff", "UTF-8", false), "bad�");
+    }
+
+    #[test]
+    fn explicit_gb2312_resolves_ambiguous_bytes() {
+        let bytes = b"\xc2\xa9";
+        assert_eq!(decode_command_output(bytes, "UTF-8", false), "©");
+        assert_eq!(decode_command_output(bytes, "GB2312", false), "漏");
+    }
+
+    #[test]
+    fn packet_splits_and_byte_limits_preserve_complete_characters() {
+        let mut bytes = Vec::new();
+        assert!(!append_bounded(&mut bytes, b"\xd6", 3));
+        assert!(append_bounded(&mut bytes, b"\xd0\xce\xc4", 3));
+        assert_eq!(decode_command_output(&bytes, "UTF-8", true), "中");
+        assert_eq!(decode_command_output(&bytes, "GBK", true), "中");
+        assert_eq!(decode_command_output(&"中文".as_bytes()[..5], "UTF-8", true), "中");
+    }
 }
 
 /// Outcome of a connection probe for headless front-ends. Prompts cannot be

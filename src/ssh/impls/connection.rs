@@ -413,3 +413,15 @@ mod automation_cancellation_tests {
         assert!(child.await.is_err());
     }
 }
+
+// The lease, rather than an individual tool call, owns reusable transports.
+// Creating the guard before awaiting the handshake keeps cancellation fail-closed.
+pub(crate) struct LeaseGuard(CancelGroupOnDrop);
+impl LeaseGuard {
+    pub(crate) fn new() -> Self {
+        Self(CancelGroupOnDrop(Arc::new(Mutex::new(TransportGroup::default()))))
+    }
+    pub(crate) async fn scope<F: Future>(&self, f: F) -> F::Output {
+        AUTOMATION_TRANSPORTS.scope(self.0.0.clone(), f).await
+    }
+}

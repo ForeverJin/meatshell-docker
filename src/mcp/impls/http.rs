@@ -14,7 +14,7 @@ use axum::{
 use futures::{future::BoxFuture, StreamExt};
 use rmcp::{
     model::{
-        CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
+        CallToolRequestParams, CallToolResult, Implementation, ListToolsResult,
         PaginatedRequestParams, ServerCapabilities, ServerInfo,
     },
     service::RequestContext,
@@ -108,6 +108,7 @@ pub(super) struct Boundary {
 #[derive(Clone)]
 struct HttpTools {
     allow_config_import: bool,
+    allow_remote_delete: bool,
     scope: String,
     calls: Arc<Semaphore>,
 }
@@ -152,7 +153,7 @@ impl ServerHandler for HttpTools {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("meatshell", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Access the operator-authorized MeatShell profile. Stored credentials are never returned. OAuth does not override local tool permissions.")
+            .with_instructions(super::tools::INSTRUCTIONS)
     }
 
     async fn list_tools(
@@ -165,7 +166,12 @@ impl ServerHandler for HttpTools {
             let read_only = matches!(
                 tool["name"].as_str(),
                 Some(
-                    "list_sessions" | "get_session" | "list_remote_files" | "read_remote_text_file"
+                    "list_sessions"
+                        | "get_session"
+                        | "list_remote_files"
+                        | "read_remote_text_file"
+                        | "poll_job"
+                        | "read_job_output"
                 )
             );
             if tool.get("annotations").is_none() {
@@ -213,11 +219,11 @@ impl ServerHandler for HttpTools {
             _ = context.ct.cancelled() => return Err(ErrorData::internal_error("request cancelled", None)),
             _ = session_cancel.0.cancelled() => return Err(ErrorData::internal_error("session closed", None)),
             _ = tokio::time::sleep(remaining) => return Err(ErrorData::internal_error("request deadline or access token expiry reached", None)),
-            result = super::tools::call_mcp(&request.name, &args, self.allow_config_import) => result,
+            result = crate::ssh::pool::CALLER.scope(format!("oauth:{}",principal.subject), super::tools::call_mcp(&request.name, &args, self.allow_config_import, self.allow_remote_delete)) => result,
         };
         Ok(match result {
             Ok(value) => CallToolResult::structured(value),
-            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
+            Err(error) => CallToolResult::structured_error(super::tools::error(&error)),
         })
     }
 }
@@ -533,7 +539,7 @@ impl Service<Request> for McpDispatch {
     }
 }
 
-pub(super) fn run(path: &str, allow_config_import: bool) -> Result<()> {
+pub(super) fn run(path: &str, allow_config_import: bool, allow_remote_delete: bool) -> Result<()> {
     ensure!(
         std::fs::metadata(path)
             .context("read HTTP config metadata")?
@@ -572,7 +578,7 @@ pub(super) fn run(path: &str, allow_config_import: bool) -> Result<()> {
             streams: Arc::new(Semaphore::new(16)),
             stateless_unknown: matches!(config.unknown_session, UnknownSessionPolicy::Stateless) });
         let shutdown = CancellationToken::new();
-        let tools = HttpTools { allow_config_import, scope: state.oauth.config.required_scope.clone(), calls: Arc::new(Semaphore::new(16)) };
+        let tools = HttpTools { allow_config_import, allow_remote_delete, scope: state.oauth.config.required_scope.clone(), calls: Arc::new(Semaphore::new(16)) };
         let base = StreamableHttpServerConfig::default()
             .with_allowed_hosts([public_authority, config.bind.to_string()])
             .with_cancellation_token(shutdown.child_token());

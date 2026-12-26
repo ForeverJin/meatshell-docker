@@ -5,7 +5,12 @@
 /// depend on whether the MCP server itself is enabled.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Frontend {
-    Mcp { allow_config_import: bool },
+    Mcp {
+        allow_config_import: bool,
+        /// Destructive remote deletes need an explicit startup opt-in; they are
+        /// never enabled by the profile alone.
+        allow_remote_delete: bool,
+    },
     Cli,
 }
 
@@ -19,7 +24,19 @@ impl Frontend {
             self,
             Self::Cli
                 | Self::Mcp {
-                    allow_config_import: true
+                    allow_config_import: true,
+                    ..
+                }
+        )
+    }
+
+    pub(crate) fn allows_remote_delete(self) -> bool {
+        matches!(
+            self,
+            Self::Cli
+                | Self::Mcp {
+                    allow_remote_delete: true,
+                    ..
                 }
         )
     }
