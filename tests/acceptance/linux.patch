@@ -1,0 +1,26 @@
+--- a/tests/agent_e2e.py
++++ b/tests/agent_e2e.py
+@@ -84,4 +84,23 @@
+             second=tool("run_command",command='echo "$SSH_CONNECTION"')["stdout"]
+             assert first==second, "connection was not reused"
++            tid=dict(terminal_id=tool("open_terminal", shell="bash")["terminal_id"])
++            def async_cmd(cmd):
++                print("start",tool("terminal_exec",**tid,command=cmd,wait=False),flush=True)
++            def read():
++                result=tool("terminal_read",**tid,wait_ms=1500)
++                print("read",result,flush=True)
++                return result
++            async_cmd(r"printf '\344'; sleep .6; printf '\270\255'")
++            a=read()
++            time.sleep(.75)
++            b=read()
++            print("UTF8",a["stdout"]+b["stdout"]=="中",flush=True)
++            async_cmd("printf OLD")
++            time.sleep(.4)
++            print("NEXT",tool("terminal_exec",**tid,command="printf NEW"),flush=True)
++            async_cmd("sleep 10")
++            print("CLOSE",tool("close_terminal",**tid),tool("terminal_read",**tid),flush=True)
++            tid=dict(terminal_id=tool("open_terminal", shell="bash")["terminal_id"])
++            print("EXIT",tool("terminal_exec",**tid,command="exit 7"),tool("terminal_read",**tid),flush=True)
+             a = tool("run_commands", execution_mode="shared", shell="bash", cwd=temp, stop_on_error=False,
+                      commands=["cd files", "x=中文", "printf $x; printf err >&2; false", "pwd"], return_cwd=True)
