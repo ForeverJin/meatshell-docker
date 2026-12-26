@@ -107,6 +107,8 @@ fn frame(shell: &str, cmd: &str, key: &str, pty: bool) -> Result<String> {
 struct Output {
     data: Vec<u8>,
     pending: Vec<u8>,
+    decoder: Option<crate::terminal::TerminalEncoding>,
+    cmd_prefix: bool,
     done: bool,
     truncated: bool,
 }
@@ -166,6 +168,36 @@ impl Output {
             .and_then(|x| x.split_once(':'))
             .context("invalid shell status")?;
         Ok(Some((code.parse()?, cwd.into())))
+    }
+    fn read_chunk(&mut self, label: &str, finished: bool) -> String {
+        // Only the first CRLF belongs to the redirected CMD prompt.
+        if self.cmd_prefix {
+            if !finished && (self.data.is_empty() || self.data == b"\r") {
+                return String::new();
+            }
+            self.cmd_prefix = false;
+            if self.data.starts_with(b"\r\n") {
+                self.data.drain(..2);
+            }
+        }
+        // Retain the existing charset fallback for a single complete read.
+        if finished && self.decoder.is_none() {
+            return self.take(label);
+        }
+        if !finished && self.data.is_empty() && !self.truncated {
+            return String::new();
+        }
+        let mut decoder = self
+            .decoder
+            .take()
+            .unwrap_or_else(|| crate::terminal::TerminalEncoding::new(label));
+        let text = decoder.decode_chunk(&self.data, finished && !self.truncated);
+        self.data.clear();
+        // Never combine bytes from opposite sides of an output limit.
+        if !finished && !self.truncated {
+            self.decoder = Some(decoder);
+        }
+        text
     }
     fn take(&mut self, label: &str) -> String {
         let data = std::mem::take(&mut self.data);
@@ -263,6 +295,7 @@ impl Shell {
         let line = frame(&self.kind, cmd, &key, self.pty)?;
         self.started = Instant::now();
         self.out.done = false;
+        self.out.cmd_prefix = self.kind == "cmd";
         self.err.done = self.pty;
         self.limit = limit;
         self.key = key;
@@ -315,14 +348,9 @@ impl Shell {
     }
     fn result(&mut self) -> Value {
         let truncated = self.out.truncated || self.err.truncated;
-        let stdout = self.out.take(&self.encoding);
-        // CMD inserts a blank line before the next prompt on redirected stdin.
-        let stdout = if self.kind == "cmd" {
-            stdout.strip_prefix("\r\n").unwrap_or(&stdout)
-        } else {
-            &stdout
-        };
-        let stderr = self.err.take(&self.encoding);
+        let finished = self.key.is_empty();
+        let stdout = self.out.read_chunk(&self.encoding, finished);
+        let stderr = self.err.read_chunk(&self.encoding, finished);
         self.out.truncated = false;
         self.err.truncated = false;
         json!({"state":if self.closed{"disconnected"}else if self.key.is_empty(){"ready"}else{"running"},
@@ -491,6 +519,8 @@ static TERMS: LazyLock<Mutex<HashMap<String, Arc<Entry>>>> = LazyLock::new(Defau
 
 async fn serve(mut sh: Shell, mut rx: mpsc::Receiver<(Action, Reply)>, idle: Duration) {
     let mut pending: Option<Reply> = None;
+    // A wait=false command owns its output until the client reads its final state.
+    let mut unread = false;
     let mut deadline = Instant::now() + idle;
     loop {
         tokio::select! {
@@ -523,15 +553,22 @@ async fn serve(mut sh: Shell, mut rx: mpsc::Receiver<(Action, Reply)>, idle: Dur
                 match action{
                     Action::Exec(cmd,wait,duration,limit)=>{
                         if !sh.key.is_empty(){let _=tx.send(Err(anyhow!("terminal busy")));continue;}
+                        if unread {
+                            let _=tx.send(Err(anyhow!("terminal busy: call terminal_read until ready before terminal_exec")));
+                            continue;
+                        }
                         deadline=Instant::now()+duration;
                         match timeout_at(deadline,sh.send(&cmd,limit)).await {
                             Ok(Ok(())) if wait=>pending=Some(tx),
-                            Ok(Ok(()))=>{let _=tx.send(Ok(json!({"state":"running"})));}
+                            Ok(Ok(()))=>{unread=true;let _=tx.send(Ok(json!({"state":"running"})));}
                             Ok(Err(e))=>{let _=tx.send(Err(e));if !sh.key.is_empty(){break;}}
                             Err(_)=>break,
                         }
                     }
-                    Action::Read=>{let _=tx.send(Ok(sh.result()));}
+                    Action::Read=>{
+                        if sh.key.is_empty(){unread=false;}
+                        let _=tx.send(Ok(sh.result()));
+                    }
                     Action::Input(data)=>{
                         if sh.key.is_empty(){
                             let _=tx.send(Err(anyhow!("terminal is ready; use terminal_exec to start a command")));
@@ -686,6 +723,54 @@ pub(super) async fn call(name: &str, a: &Value, frontend: Frontend) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incremental_reads_keep_each_stream_and_character_intact() {
+        for label in ["UTF-8", "GBK"] {
+            let bytes = crate::terminal::TerminalEncoding::new(label).encode("中文".as_bytes());
+            for split in 1..bytes.len() {
+                let mut out = Output::default();
+                let mut err = Output::default();
+                out.append(&bytes[..split], 64);
+                err.append(&bytes[..1], 64);
+                let first = out.read_chunk(label, false);
+                assert_eq!(err.read_chunk(label, false), "");
+                assert_eq!(out.read_chunk(label, false), "");
+                out.append(&bytes[split..], 64);
+                err.append(&bytes[1..], 64);
+                assert_eq!(first + &out.read_chunk(label, true), "中文");
+                assert_eq!(err.read_chunk(label, true), "中文");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_or_finished_streams_do_not_leak_partial_characters() {
+        let mut out = Output::default();
+        out.append(&[0xe4], 8);
+        assert_eq!(out.read_chunk("UTF-8", false), "");
+        assert_eq!(out.read_chunk("UTF-8", true), "�");
+        out.append("中".as_bytes(), 2);
+        assert_eq!(out.read_chunk("UTF-8", false), "");
+        assert!(out.truncated);
+        out.truncated = false;
+        out.append(b"next", 8);
+        assert_eq!(out.read_chunk("UTF-8", true), "next");
+    }
+
+    #[test]
+    fn cmd_removes_one_prompt_even_across_reads() {
+        let mut out = Output {
+            cmd_prefix: true,
+            ..Output::default()
+        };
+        out.append(b"\r", 64);
+        assert_eq!(out.read_chunk("GBK", false), "");
+        out.append(b"\nfirst", 64);
+        assert_eq!(out.read_chunk("GBK", false), "first");
+        out.append(b"\r\nsecond", 64);
+        assert_eq!(out.read_chunk("GBK", true), "\r\nsecond");
+    }
+
     #[test]
     fn split_trailers_and_limits() {
         let key = "01abcd02";

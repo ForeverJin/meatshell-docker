@@ -408,3 +408,15 @@ from the HTTP transport session. Use saved_session_id when a bridge consumes ses
 
 Run the Linux loopback integration test with `python3 tests/agent_e2e.py`
 after a debug build. It needs OpenSSH server and an unprivileged local user.
+
+## Persistent terminal reads in 1.0.0
+
+After `terminal_exec(wait=false)`, send input with `terminal_write` as needed and
+call `terminal_read` until the response reports `ready`. Append stdout and stderr
+separately, including output in that final response. A read may return an empty
+string while the decoder waits for the rest of a multibyte character.
+
+Starting another command before the final read returns `TERMINAL_BUSY`, even if
+the process has already finished. Drain the previous result before retrying.
+Use `close_terminal` to discard the shell and any unread output. If the terminal
+disconnects, open a new one and verify the previous operation before retrying it.

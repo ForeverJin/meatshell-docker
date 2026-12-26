@@ -108,6 +108,38 @@ Subsystem sftp internal-sftp
                 assert "hello agent" in got["stdout"], got
                 assert tool("close_terminal", **tid)["state"]=="closed"
                 assert tool("terminal_read", **tid)["error"]["code"]=="TERMINAL_DISCONNECTED"
+            # Standalone stdout and stderr decoders must survive a real read boundary.
+            tid = dict(terminal_id=tool("open_terminal", shell="bash")["terminal_id"])
+            command = (r"printf 'A\344'; printf 'B\346' >&2; read -r go; "
+                       r"printf '\270\255'; printf '\226\207' >&2")
+            assert tool("terminal_exec", **tid, command=command, wait=False)["state"] == "running"
+            stdout = stderr = ""
+            for _ in range(4):
+                part = tool("terminal_read", **tid, wait_ms=1000)
+                stdout += part["stdout"]
+                stderr += part["stderr"]
+                if stdout and stderr:
+                    break
+            assert (stdout, stderr) == ("A", "B"), (stdout, stderr)
+            tool("terminal_write", **tid, data="go\n")
+            for _ in range(5):
+                part = tool("terminal_read", **tid, wait_ms=1000)
+                stdout += part["stdout"]
+                stderr += part["stderr"]
+                if part["state"] == "ready":
+                    break
+            assert part["state"] == "ready" and (stdout, stderr) == ("A中", "B文"), part
+            tool("terminal_exec", **tid, command="printf OLD", wait=False)
+            time.sleep(.4)
+            busy = tool("terminal_exec", **tid, command="printf NEW")
+            assert busy["error"]["code"] == "TERMINAL_BUSY", busy
+            old = tool("terminal_read", **tid, wait_ms=2000)
+            assert old["stdout"] == "OLD", old
+            if old["state"] == "running":
+                assert tool("terminal_read", **tid, wait_ms=2000)["state"] == "ready"
+            assert tool("terminal_exec", **tid, command="printf NEW")["stdout"] == "NEW"
+            tool("close_terminal", **tid)
+            print("PASS: split UTF-8 on both streams and unread async output isolation")
             extra=tool("run_commands",execution_mode="shared",commands=["exit 7","echo should-not-run"],stop_on_error=False)
             assert extra["stopped_early"] and extra["results"][0]["exit_code"]==7,extra
             ended=tool("open_terminal",shell="sh")

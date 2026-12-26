@@ -18,6 +18,15 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: Check Docker entrypoint with Windows-style Git checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d)"
+          git -c core.autocrlf=true checkout-index --prefix="$probe/" -- docker/entrypoint.sh
+          cmp docker/entrypoint.sh "$probe/docker/entrypoint.sh"
+          test "$(head -n 1 "$probe/docker/entrypoint.sh")" = '#!/bin/sh'
+          sh -n "$probe/docker/entrypoint.sh"
       - name: Install build and synthetic test dependencies
         run: |
           sudo apt-get update

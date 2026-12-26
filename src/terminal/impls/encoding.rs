@@ -18,12 +18,16 @@ impl TerminalEncoding {
     }
 
     pub(crate) fn decode(&mut self, input: &[u8]) -> String {
+        self.decode_chunk(input, false)
+    }
+
+    pub(crate) fn decode_chunk(&mut self, input: &[u8], last: bool) -> String {
         let mut output = String::with_capacity(input.len().saturating_mul(2).max(16));
         let mut offset = 0;
         loop {
             let (result, read, _) =
                 self.decoder
-                    .decode_to_string(&input[offset..], &mut output, false);
+                    .decode_to_string(&input[offset..], &mut output, last);
             offset += read;
             match result {
                 CoderResult::InputEmpty => break,

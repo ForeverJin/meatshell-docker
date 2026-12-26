@@ -54,7 +54,7 @@ pub(super) fn extend(tools: &mut Value) {
         required.extend_from_slice(fields);
         array.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}}));
     };
-    terminal("terminal_exec","Run a command in the existing shell. Use wait=false for interactive input, then terminal_read and terminal_write. Timeouts discard the terminal.",json!({"command":string,"timeout_seconds":timeout,"wait":{"type":"boolean","default":true},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":2097152,"default":1048576}}),&["command"]);
+    terminal("terminal_exec","Run a command in the existing shell. Use wait=false for interactive input, then terminal_write as needed and terminal_read until ready. New commands return TERMINAL_BUSY until the final read. Timeouts discard the terminal.",json!({"command":string,"timeout_seconds":timeout,"wait":{"type":"boolean","default":true},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":2097152,"default":1048576}}),&["command"]);
     terminal("terminal_write","Send stdin exactly as supplied to a running program, including any desired newline. Use a POSIX PTY for Ctrl+C.",json!({"data":{"type":"string"}}),&["data"]);
     terminal("terminal_read","Consume buffered output and return running or ready state. wait_ms waits for output or completion.",json!({"wait_ms":{"type":"integer","minimum":0,"maximum":10000,"default":0}}),&[]);
     terminal(
